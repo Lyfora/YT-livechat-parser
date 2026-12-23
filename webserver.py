@@ -1,8 +1,9 @@
 from flask import Flask, request, jsonify
-from threading import Thread
+from threading import Thread, Lock
 import os
 import asyncio
 import hmac
+import json
 import logging
 
 logging.basicConfig(level=logging.INFO)
@@ -35,48 +36,119 @@ def setup(bot_instance, song_list, active_streams, idx_ref, send_song_list_fn, p
 def home():
     return "Discord Bot is Ok"
 
+# Donations that arrive while no stream is monitored wait here until !start_live_chat
+PENDING_FILE = 'pending_trakteer.json'
+_pending_lock = Lock()
+
+def _one_line(value) -> str:
+    """Collapse newlines/extra spaces so a song stays on one queue line."""
+    return ' '.join(str(value or '').split())
+
+def _reply(code, status, message, **extra):
+    """Every webhook answer is logged with its reason and returned as JSON."""
+    log = logging.info if code < 400 else logging.warning
+    log(f"Trakteer webhook -> {code} {status}: {message}")
+    return jsonify({"status": status, "message": message, **extra}), code
+
+def _load_state():
+    """{'songs': waiting donations, 'seen': transaction_ids already saved while no stream was up}."""
+    try:
+        with open(PENDING_FILE, encoding='utf-8') as f:
+            state = json.load(f)
+    except (FileNotFoundError, ValueError):
+        state = {}
+    if isinstance(state, list):  # older file: just the songs
+        state = {"songs": state}
+    state.setdefault("songs", [])
+    state.setdefault("seen", [])
+    return state
+
+def _save_state(state):
+    tmp = PENDING_FILE + '.tmp'
+    with open(tmp, 'w', encoding='utf-8') as f:
+        json.dump(state, f, ensure_ascii=False)
+    os.replace(tmp, PENDING_FILE)
+
+def _already_saved(transaction_id) -> bool:
+    with _pending_lock:
+        return bool(transaction_id) and transaction_id in _load_state()["seen"]
+
+def _hold_donation(name, message, transaction_id) -> int:
+    """Save a donation for later. Returns how many are waiting."""
+    with _pending_lock:
+        state = _load_state()
+        state["songs"].append({"name": name, "message": message})
+        if transaction_id:
+            state["seen"] = (state["seen"] + [transaction_id])[-500:]
+        _save_state(state)
+        return len(state["songs"])
+
+def take_pending():
+    """Return the waiting donations and clear them (seen transaction_ids are kept)."""
+    with _pending_lock:
+        state = _load_state()
+        songs = state["songs"]
+        if songs:
+            state["songs"] = []
+            _save_state(state)
+        return songs
+
 @app.route('/trakteer-webhook', methods=['POST'])
 def trakteer_webhook():
-    # --- Debug logging ---
     logging.info("=== TRAKTEER WEBHOOK HIT ===")
     logging.info(f"Body: {request.get_data(as_text=True)}")  # headers are not logged: they contain the token
 
-    # --- Token validation ---
     token = request.headers.get('X-Webhook-Token', '')
-    if TRAKTEER_TOKEN and not hmac.compare_digest(token, TRAKTEER_TOKEN):
-        logging.warning("Webhook token mismatch — returning 401")
-        return jsonify({"status": "error", "message": "Unauthorized"}), 401
+    if TRAKTEER_TOKEN and not hmac.compare_digest(token.encode(), TRAKTEER_TOKEN.encode()):
+        return _reply(401, "unauthorized",
+                      "Wrong or missing X-Webhook-Token header. It must match TRAKTEER_TOKEN.")
 
     data = request.get_json(silent=True)
-    if not data:
-        return jsonify({"status": "error", "message": "Invalid JSON"}), 400
+    if not isinstance(data, dict) or not data:
+        return _reply(400, "invalid_body",
+                      "Body must be a non-empty JSON object sent as application/json "
+                      f"(got Content-Type '{request.content_type}', {len(request.get_data())} bytes).")
 
-    supporter_name = data.get('supporter_name', 'Anonymous')
-    supporter_message = data.get('supporter_message', '').strip()
+    # Only these two fields are used; the rest of Trakteer's payload is ignored
+    name = _one_line(data.get('supporter_name')) or 'Anonymous'
+    message = _one_line(data.get('supporter_message'))
+    if not message:
+        return _reply(200, "ignored",
+                      f"Donation from {name} has an empty supporter_message, so there is no song to queue.")
+    song = f"(Trakteer) - {message} - {name}"
 
-    if not supporter_message:
-        return jsonify({"status": "ignored", "message": "No supporter_message, nothing to add"}), 200
+    # A resend of a donation that was saved while no stream was up must not add it twice
+    transaction_id = _one_line(data.get('transaction_id'))
+    if _already_saved(transaction_id):
+        return _reply(200, "duplicate", "This donation was already saved, so it is not added twice.",
+                      supporter_name=name, supporter_message=message, song=song)
 
-    # Find the active discord channel
     if not _active_streams:
-        return jsonify({"status": "error", "message": "No active stream"}), 400
+        try:
+            waiting = _hold_donation(name, message, transaction_id)
+        except OSError as e:
+            return _reply(500, "not_saved", f"No stream is up, and the song could not be saved: {e}")
+        return _reply(400, "no_stream",
+                      f"No stream is up. Song saved ({waiting} waiting); it is added after !start_live_chat. "
+                      "No need to send it again.",
+                      supporter_name=name, supporter_message=message, song=song)
+
+    # Pick the first active channel (there is typically only one)
+    channel = _bot.get_channel(next(iter(_active_streams)))
+    if channel is None:
+        return _reply(500, "channel_not_found",
+                      "The Discord channel of the active stream was not found. "
+                      "Run !stop_live_chat then !start_live_chat again.", song=song)
 
     # Note: !pause / !pause <n> only affect YouTube chat requests. Trakteer donations are paid,
     # so they are always queued while a stream is active.
-
-    # Pick the first active channel (there is typically only one)
-    channel_id = next(iter(_active_streams))
-    channel = _bot.get_channel(channel_id)
-    if channel is None:
-        return jsonify({"status": "error", "message": "Channel not found"}), 500
-
     # Schedule the coroutine on the bot's event loop
     asyncio.run_coroutine_threadsafe(
-        _add_song_from_trakteer(channel, supporter_name, supporter_message),
+        _add_song_from_trakteer(channel, name, message),
         _bot.loop
     )
-
-    return jsonify({"status": "ok", "message": "Song queued"}), 200
+    return _reply(200, "ok", "Song added to the queue.",
+                  supporter_name=name, supporter_message=message, song=song)
 
 
 async def _add_song_from_trakteer(channel, supporter_name: str, song_title: str):

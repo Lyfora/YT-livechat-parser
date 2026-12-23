@@ -151,20 +151,54 @@ def restore_cache(channel_id, video_id=None) -> bool:
     processed_messages.update(data.get('processed_messages', []))
     return True
 
-_BULK_LINE = re.compile(r'^(✅|▶️?|⏳)\s*(.+)$')
+_STATUS_LINE = re.compile(r'^(✅|▶\ufe0f?|⏳)\s*(.*)$')
+_NUMBER_LINE = re.compile(r'^#(\d+)\s*🎵?$')
+_NUMBER_PREFIX = re.compile(r'^#(\d+)\s*🎵?\s*(.+)$')
 
 def parse_bulk(text: str):
-    """Parse a pasted '#N / ✅ title - author' list. Returns (songs, play_state_dict)."""
-    songs = []
-    state = {'youtube': 0, 'trakteer': 0, 'now': None}
+    """Parse a pasted queue list. Returns (songs, play_state_dict).
+
+    Understands both formats:
+      - !export_song / old list:   '#1' on its own line, then '✅ title - author'
+      - !list_song view (Discord): '✅ #2 title - author' (Trakteer and YouTube lists pasted one after the other)
+    When every line has its song number, songs are put back in number order (and repeats of the
+    same number are merged), so pasting the two lists in any order gives the original queue.
+    """
+    entries = []  # (number or None, status, title, author)
+    pending_num = None
     for raw in text.splitlines():
-        line = re.sub(r'^#\d+\s*🎵?\s*', '', raw.strip())  # allow '#1 ✅ ...' on one line
-        m = _BULK_LINE.match(line)
-        if not m or ' - ' not in m.group(2):
+        line = raw.strip().replace('**', '')
+        m_num = _NUMBER_LINE.match(line)
+        if m_num:                                   # old format: number on its own line
+            pending_num = int(m_num.group(1))
+            continue
+        m_lead = re.match(r'^#(\d+)\s*🎵?\s+(?=✅|▶|⏳)', line)   # '#1 ✅ title - author'
+        if m_lead:
+            pending_num = int(m_lead.group(1))
+            line = line[m_lead.end():]
+        m = _STATUS_LINE.match(line)
+        if not m:
             continue
         status, body = m.groups()
+        num, pending_num = pending_num, None
+        if num is None:                             # new format: number inside the line
+            m_in = _NUMBER_PREFIX.match(body.strip())
+            if m_in:
+                num, body = int(m_in.group(1)), m_in.group(2)
+        if ' - ' not in body:
+            continue
         title, author = body.rsplit(' - ', 1)  # titles may contain ' - ', the author is last
-        title, author = title.strip(), author.strip()
+        entries.append((num, status, title.strip(), author.strip()))
+
+    if entries and all(e[0] is not None for e in entries):
+        by_number = {}
+        for e in entries:
+            by_number[e[0]] = e             # same number pasted twice: last one wins
+        entries = [by_number[n] for n in sorted(by_number)]
+
+    songs = []
+    state = {'youtube': 0, 'trakteer': 0, 'now': None}
+    for _, status, title, author in entries:
         source = 'trakteer' if title.startswith('(Trakteer)') else 'youtube'
         songs.append([title, author, source])
         if status.startswith('▶') or status == '✅':
@@ -330,12 +364,29 @@ def _short(text, n):
     text = text.strip()
     return text if len(text) <= n else text[:max(1, n - 1)].rstrip() + "…"
 
-def build_ngintip_compact(author, limit=YT_CHAT_LIMIT):
-    """YouTube-chat version of !ngintip: ONE single-line message (max 200 chars).
+def _join_and(items):
+    """['A'] -> 'A', ['A','B'] -> 'A & B', ['A','B','C'] -> 'A, B & C'."""
+    if len(items) <= 1:
+        return "".join(items)
+    return ", ".join(items[:-1]) + " & " + items[-1]
 
-    Song titles are shortened until everything fits. If the request hint (for people
-    without a request) doesn't fit as well, it follows as a second message.
-    Returns a list of 1-2 messages.
+def _join_lalu(items):
+    """['A'] -> 'A', ['A','B'] -> 'A lalu B', ['A','B','C'] -> 'A, B, lalu C'."""
+    if len(items) <= 1:
+        return "".join(items)
+    if len(items) == 2:
+        return f"{items[0]} lalu {items[1]}"
+    return ", ".join(items[:-1]) + f", lalu {items[-1]}"
+
+def build_ngintip_compact(author, limit=YT_CHAT_LIMIT):
+    """YouTube-chat version of !ngintip: ONE single-line message (max 200 chars), like
+
+    @user Request kamu: A (#14) & B (#15). Lily lagi nyanyi X (#11/18). Next: P, Q, lalu R 🎶
+
+    Song titles are shortened until it fits; if it still doesn't, the Trakteer song moves to its
+    own chat line, then fewer "Next" songs are shown. People without a request also get the
+    "Pakai command !req ..." hint as a separate chat line.
+    Returns a list of 1-3 messages.
     """
     now_id = now_playing_id()
     total = len(song_list)
@@ -345,52 +396,56 @@ def build_ngintip_compact(author, limit=YT_CHAT_LIMIT):
     yt_ids = [i for i in sorted(song_list)
               if song_source(song_list[i]) == 'youtube' and song_status(i) == 'pending'][:3]
     trakteer_id = next_in_source('trakteer')
+    nothing_next = not yt_ids and not trakteer_id
 
     def render(tmax, n_yt=3, with_trakteer=True):
-        nmax = tmax + 4  # requester names get a bit more room than titles
-
         def title(i):
             return _short(_clean_title(song_list[i][0]), tmax)
 
-        def who(i):
-            return _short(str(song_list[i][1]), nmax)
-
-        parts = []
-        if playing_mine or upcoming:
-            if len(upcoming) == 1 and not playing_mine:
-                parts.append(f"Lagu yg kamu request {title(upcoming[0])} ada di urutan ke - {upcoming[0]}")
-            else:
-                pieces = ([f"{title(now_id)} (lagi dinyanyiin)"] if playing_mine else [])
-                pieces += [f"{title(i)} (ke - {i})" for i in upcoming]
-                parts.append("Lagu yg kamu request: " + ", ".join(pieces))
-        elif mine:
-            parts.append(f"Lagu yg kamu request {title(mine[-1])} sudah dinyanyiin (urutan ke - {mine[-1]})")
+        sentences = []
+        items = [f"{title(now_id)} (#{now_id}, lagi dinyanyiin)"] if playing_mine else []
+        items += [f"{title(i)} (#{i})" for i in upcoming]
+        if not items and mine:
+            items.append(f"{title(mine[-1])} (#{mine[-1]}, sudah dinyanyiin)")
+        if items:
+            sentences.append("Request kamu: " + _join_and(items) + ".")
 
         if not song_list:
-            parts.append("Queue masih kosong")
+            sentences.append("Queue masih kosong.")
         elif not now_id:
-            parts.append("Lily belum mulai nyanyi")
+            sentences.append("Lily belum mulai nyanyi.")
         else:
-            parts.append(f"Sekarang Lily nyanyiin {title(now_id)} (ke - {now_id} dari {total} Lagu)")
-        if yt_ids and n_yt:
-            parts.append("Next: " + ", ".join(f"{n}. {who(i)} - {title(i)}" for n, i in enumerate(yt_ids[:n_yt], start=1)))
-        if with_trakteer and trakteer_id:
-            parts.append(f"💚 {who(trakteer_id)} - {title(trakteer_id)}")
-        return f"{author} " + " | ".join(parts)
+            sentences.append(f"Lily lagi nyanyi {title(now_id)} (#{now_id}/{total}).")
 
-    # Keep as much as possible: shorten titles first, then drop the least important parts
-    attempts = [(40, 3, True), (30, 3, True), (24, 3, True), (18, 3, True), (14, 3, True),
-                (14, 3, False), (12, 2, False), (10, 2, False), (10, 1, False), (10, 0, False)]
+        nxt = []
+        if yt_ids[:n_yt]:
+            nxt.append(_join_lalu([title(i) for i in yt_ids[:n_yt]]))
+        if with_trakteer and trakteer_id:
+            nxt.append(f"💚 Trakteer: {title(trakteer_id)}")
+        if nxt:
+            sentences.append("Next: " + ". ".join(nxt) + " 🎶")
+        elif nothing_next and song_list and now_id:
+            sentences.append("Belum ada lagu selanjutnya 🎶")
+        return f"{author} " + " ".join(sentences)
+
+    # Keep as much as possible: shorten titles a little, then move the Trakteer song to its own
+    # line, then shorten more, then show fewer "Next" songs
+    attempts = [(60, 3, True), (40, 3, True), (30, 3, True), (24, 3, True),
+                (40, 3, False), (30, 3, False), (24, 3, False), (18, 3, False), (14, 3, False),
+                (12, 2, False), (10, 2, False), (10, 1, False), (10, 0, False)]
     message = None
+    trakteer_in_message = False
     for tmax, n_yt, with_trakteer in attempts:
         candidate = render(tmax, n_yt, with_trakteer)
         if len(candidate) <= limit:
-            message = candidate
+            message, trakteer_in_message = candidate, with_trakteer
             break
     if message is None:
         message = candidate[:limit - 1] + "…"
 
     messages = [message]
+    if trakteer_id and not trakteer_in_message:
+        messages.append(_short(f"💚 Trakteer berikutnya: {_clean_title(song_list[trakteer_id][0])}", limit))
     if not mine:
         messages.append(NGINTIP_HINT)  # always its own chat line, so the song info keeps the full 200 chars
     return messages
@@ -424,6 +479,18 @@ async def get_live_chat_id(video_id: str) -> str:
         print(f"Error getting live chat ID: {e}")
         return None
 
+async def add_held_donations(channel):
+    """Queue the Trakteer songs that arrived while no stream was monitored."""
+    held = webserver.take_pending()
+    if not held:
+        return
+    for donation in held:
+        current_idx_ref['value'] += 1
+        song_list[current_idx_ref['value']] = [f"(Trakteer) - {donation['message']}", donation['name'], 'trakteer']
+    save_cache()
+    await channel.send(f"💚 {len(held)} lagu Trakteer yang masuk sebelum stream mulai sudah ditambahkan.")
+    await send_song_list(channel)
+
 async def fetch_live_chat_messages(video_id: str, discord_channel):
     """Fetch live chat messages and send them to Discord channel"""
     global song_list  # current_idx_ref is a dict, no need to declare global
@@ -432,9 +499,11 @@ async def fetch_live_chat_messages(video_id: str, discord_channel):
     
     if not live_chat_id:
         await discord_channel.send("❌ This video doesn't have an active live chat or isn't currently live.")
+        active_streams.pop(discord_channel.id, None)  # nothing is being monitored
         return
     
     await discord_channel.send(f"✅ Started monitoring live chat for video: `{video_id}`")
+    await add_held_donations(discord_channel)
     
     next_page_token = None
     # processed_messages is module-level (and cached) so a restart doesn't re-add old !req
@@ -878,15 +947,10 @@ def _song_field(i):
         return f"#{i} 🎵", f"▶️ {title} - {author}"
     return f"#{i}", f"⏳ {title} - {author}"
 
-MAX_SHOWN_TOTAL = 20     # max songs shown across both lists in one view (Discord-friendly)
-MAX_SHOWN_TRAKTEER = 5   # max Trakteer songs shown
+MAX_SHOWN_PER_LIST = 20  # songs per list per view; each list is its own message, so each fits Discord's limits
 
 def page_size(source):
-    """Trakteer: up to 5. YouTube: whatever is left of 20 (4 Trakteer shown -> 16, 5 -> 15)."""
-    trakteer_shown = min(MAX_SHOWN_TRAKTEER, sum(1 for s in song_list.values() if song_source(s) == 'trakteer'))
-    if source == 'trakteer':
-        return MAX_SHOWN_TRAKTEER
-    return MAX_SHOWN_TOTAL - trakteer_shown
+    return MAX_SHOWN_PER_LIST
 CONTEXT_PLAYED = {'trakteer': 1, 'youtube': 2}  # already-played songs kept above the current one
 MAX_DESC_CHARS = 3800  # embed description hard limit is 4096; stay well under
 MAX_LINE_CHARS = 150
@@ -921,14 +985,17 @@ def _build_list_embed(title, color, ids, page=None, source='youtube'):
         start = (page - 1) * size
     shown = ids[start:start + size]
 
+    command = '!list_song_trakteer' if source == 'trakteer' else '!list_song'
+    more_hint = f"(`{command} <halaman>` / `{command} all`)"
+
     def render(shown):
         lines = []
         if start > 0:
-            lines.append(f"⏸️ {start} lagu sebelumnya disembunyikan (`!list_song <halaman>` / `!list_song all`)")
+            lines.append(f"⏸️ {start} lagu sebelumnya disembunyikan {more_hint}")
         lines.extend(_song_line(i) for i in shown)
         more = len(ids) - (start + len(shown))
         if more > 0:
-            lines.append(f"➕ {more} lagu lagi (`!list_song <halaman>` / `!list_song all`)")
+            lines.append(f"➕ {more} lagu lagi {more_hint}")
         return "\n".join(lines)
 
     desc = render(shown)
@@ -1151,7 +1218,7 @@ async def help_live(ctx):
         name="📋 Lihat Queue",
         value=(
             "```\n"
-            "!list_song [n|all]         = Semua lagu (total max 20, Trakteer max 5) + status\n"
+            "!list_song [n|all]         = Semua lagu (max 20 per list) + status\n"
             "!list_song_trakteer [n|all] = Khusus list Trakteer\n"
             "!current_song              = Lagu yang sedang dinyanyikan\n"
             "!ngintip                   = Intip 3 lagu selanjutnya\n"

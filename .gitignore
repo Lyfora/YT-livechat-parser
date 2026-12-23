@@ -5,3 +5,5 @@ discord.log
 *.pyc
 queue_cache.json
 queue_cache.json.tmp
+pending_trakteer.json
+pending_trakteer.json.tmp
