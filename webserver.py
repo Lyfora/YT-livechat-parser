@@ -19,8 +19,6 @@ _paused_ref = None
 _save_cache = None
 _send_song_list = None  # coroutine fn: async def send_song_list(channel)
 
-TRAKTEER_TOKEN = os.getenv('TRAKTEER_TOKEN', '')
-
 def setup(bot_instance, song_list, active_streams, idx_ref, send_song_list_fn, paused_ref=None, save_cache_fn=None):
     """Called from lily-bot.py to give this module access to bot state."""
     global _bot, _song_list, _active_streams, _current_idx_ref, _send_song_list, _paused_ref, _save_cache
@@ -31,6 +29,9 @@ def setup(bot_instance, song_list, active_streams, idx_ref, send_song_list_fn, p
     _active_streams = active_streams
     _current_idx_ref = idx_ref
     _send_song_list = send_song_list_fn
+
+# A webhook is accepted if its X-Webhook-Token matches any of these .env values
+TOKEN_NAMES = ('TRAKTEER_TOKEN', 'TRAKTEER_TOKEN_LYFORA')
 
 @app.route('/')
 def home():
@@ -98,10 +99,15 @@ def trakteer_webhook():
     logging.info("=== TRAKTEER WEBHOOK HIT ===")
     logging.info(f"Body: {request.get_data(as_text=True)}")  # headers are not logged: they contain the token
 
-    token = request.headers.get('X-Webhook-Token', '')
-    if TRAKTEER_TOKEN and not hmac.compare_digest(token.encode(), TRAKTEER_TOKEN.encode()):
+    # Read per request: lily-bot.py imports this module before load_dotenv() has loaded .env
+    expected = [value for value in (os.getenv(n, '').strip() for n in TOKEN_NAMES) if value]
+    if not expected:
+        return _reply(500, "token_not_configured",
+                      f"Neither {' nor '.join(TOKEN_NAMES)} is set in .env, so the webhook rejects every request.")
+    token = request.headers.get('X-Webhook-Token', '').encode()
+    if not any(hmac.compare_digest(token, value.encode()) for value in expected):
         return _reply(401, "unauthorized",
-                      "Wrong or missing X-Webhook-Token header. It must match TRAKTEER_TOKEN.")
+                      f"Wrong or missing X-Webhook-Token header. It must equal {' or '.join(TOKEN_NAMES)} in .env.")
 
     data = request.get_json(silent=True)
     if not isinstance(data, dict) or not data:
